@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stampbook</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌍</text></svg>">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.css">
+<script src="https://unpkg.com/maplibre-gl@5.24.0/dist/maplibre-gl.js"></script>
+<script src="countries.js"></script>
+<script src="data.js"></script>
+<script src="routes.js"></script>
+<style>
+  :root {
+    --bg: #070b16;
+    --panel: rgba(12, 17, 30, .82);
+    --line: rgba(255, 255, 255, .1);
+    --fg: #e8ecf4;
+    --muted: #9aa5b8;
+    --stamp: #f5a524;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
+  #map { position: fixed; inset: 0; background: radial-gradient(circle at 50% 50%, #142040 0%, var(--bg) 70%); }
+  .card { position: absolute; z-index: 1; background: var(--panel); backdrop-filter: blur(10px); border: 1px solid var(--line); border-radius: 14px; }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+
+  #panel { top: 16px; left: 16px; width: 300px; max-height: calc(100% - 32px); overflow: auto; padding: 18px; }
+  h1 { margin: 0; font-size: 22px; letter-spacing: .02em; }
+  h1 span { color: var(--stamp); }
+  #stats { margin: 4px 0 14px; color: var(--muted); }
+  #stats b { color: var(--fg); font-weight: 600; }
+  .trip { display: block; width: 100%; text-align: left; padding: 9px 10px; border-radius: 9px; }
+  .trip:hover { background: rgba(255, 255, 255, .06); }
+  .trip.on { background: rgba(255, 255, 255, .1); }
+  .trip i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; }
+  .trip small { display: block; margin-left: 18px; color: var(--muted); }
+  ol { margin: 4px 0 8px 18px; padding: 0 0 0 10px; list-style: none; border-left: 2px solid var(--line); }
+  ol li { padding: 3px 0; cursor: pointer; color: var(--muted); }
+  ol li:hover { color: var(--fg); }
+  ol li b { color: var(--fg); font-weight: 500; }
+  #legend { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; align-items: center; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+  #legend svg { width: 34px; height: 8px; }
+
+  #views { top: 16px; right: 16px; display: flex; padding: 4px; }
+  #views button { padding: 7px 14px; border-radius: 10px; color: var(--muted); }
+  #views button[aria-pressed="true"] { background: rgba(255, 255, 255, .14); color: var(--fg); }
+
+  .maplibregl-popup-content { background: var(--panel); color: var(--fg); border-radius: 10px; padding: 8px 12px; backdrop-filter: blur(10px); }
+  .maplibregl-popup-tip { display: none; }
+  .maplibregl-popup-content small { color: var(--muted); }
+
+  @media (max-width: 640px) {
+    #panel { top: auto; bottom: 16px; left: 16px; right: 16px; width: auto; max-height: 40%; }
+    #views { right: 16px; }
+  }
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<aside id="panel" class="card">
+  <h1>Stamp<span>book</span></h1>
+  <div id="stats"></div>
+  <nav id="trips"></nav>
+  <div id="legend"></div>
+</aside>
+
+<div id="views" class="card" role="group" aria-label="Map style">
+  <button data-view="map" aria-pressed="true">Map</button>
+  <button data-view="sat" aria-pressed="false">Satellite</button>
+</div>
+
+<script>
+const { countries: visited, trips } = STAMPBOOK;
+const PALETTE = ['#ff5a5f', '#4cc9f0', '#b388ff', '#2ee59d', '#ff8fd8', '#ffd166'];
+const MODES = {
+  flight: { icon: '✈️', width: 2, dash: [2, 2] },
+  train: { icon: '🚆', width: 3.5 },
+  car: { icon: '🚗', width: 2.5 },
+  bus: { icon: '🚌', width: 2.5, dash: [4, 1.5] },
+  ferry: { icon: '⛴️', width: 3, dash: [0.1, 1.8] },
+};
+const R = 6371, rad = Math.PI / 180;
+
+// Points along the great circle from a to b, so routes curve correctly on the globe.
+function arc(a, b) {
+  const v = ([lng, lat]) => [Math.cos(lat * rad) * Math.cos(lng * rad), Math.cos(lat * rad) * Math.sin(lng * rad), Math.sin(lat * rad)];
+  const p = v(a), q = v(b);
+  const d = Math.acos(Math.min(1, Math.max(-1, p[0] * q[0] + p[1] * q[1] + p[2] * q[2])));
+  if (Math.sin(d) < 1e-9) return { km: d * R, coords: [a, b] }; // same point (or exact antipode)
+  const n = Math.max(2, Math.ceil(d / rad / 2)), coords = [];
+  for (let i = 0; i <= n; i++) {
+    const A = Math.sin((1 - i / n) * d) / Math.sin(d), B = Math.sin(i / n * d) / Math.sin(d);
+    const [x, y, z] = [0, 1, 2].map(k => A * p[k] + B * q[k]);
+    let lng = Math.atan2(y, x) / rad;
+    if (coords.length) lng += Math.round((coords.at(-1)[0] - lng) / 360) * 360; // stay continuous across the date line
+    coords.push([lng, Math.atan2(z, Math.hypot(x, y)) / rad]);
+  }
+  return { km: d * R, coords };
+}
+
+// Turn data.js into GeoJSON, warning about typos instead of failing silently.
+const known = new Set(COUNTRIES.features.map(f => f.properties.iso));
+visited.filter(c => !known.has(c)).forEach(c => console.warn(`data.js: unknown country code "${c}"`));
+const pairKey = (a, b) => [a, b].map(s => `${s.lng},${s.lat}`).sort().join(';'); // same in route.mjs
+const legs = [], stops = [], drawn = new Set();
+let totalKm = 0;
+trips.forEach((trip, t) => {
+  trip.color ??= PALETTE[t % PALETTE.length];
+  trip.km = 0;
+  trip.stops.forEach((s, i) => {
+    if (typeof s.lat !== 'number' || typeof s.lng !== 'number') return console.warn(`data.js: "${trip.name}" stop "${s.name}" needs numeric lat and lng`);
+    stops.push({ type: 'Feature', properties: { trip: t, name: s.name, date: s.date ?? '', color: trip.color }, geometry: { type: 'Point', coordinates: [s.lng, s.lat] } });
+    if (i === 0) return;
+    const prev = trip.stops[i - 1];
+    if (!MODES[s.by]) console.warn(`data.js: "${trip.name}" stop "${s.name}" has unknown by: "${s.by}", drawn as car`);
+    const by = MODES[s.by] ? s.by : 'car', pair = pairKey(prev, s);
+    const road = (by === 'car' || by === 'bus') && ROUTES[pair];
+    if ((by === 'car' || by === 'bus') && !road) console.warn(`routes.js: no road route for ${prev.name} → ${s.name}, run: node route.mjs`);
+    // Without a road route: great circles from stop to stop, through the optional via points (e.g. a river).
+    const { km, coords } = road || [[prev.lng, prev.lat], ...(s.via ?? []), [s.lng, s.lat]].slice(1).reduce((acc, p, j, rest) => {
+      const a = arc(j ? rest[j - 1] : [prev.lng, prev.lat], p);
+      return { km: acc.km + a.km, coords: acc.coords.concat(j ? a.coords.slice(1) : a.coords) };
+    }, { km: 0, coords: [] });
+    trip.km += km;
+    // Out and back on the same leg is drawn once: two overlapping dashed lines would look solid.
+    if (drawn.has(`${t}|${by}|${pair}`)) return;
+    drawn.add(`${t}|${by}|${pair}`);
+    legs.push({ type: 'Feature', properties: { trip: t, by, color: trip.color }, geometry: { type: 'LineString', coordinates: coords } });
+  });
+  totalKm += trip.km;
+});
+
+const fmt = km => Math.round(km).toLocaleString('en') + ' km';
+document.getElementById('stats').innerHTML =
+  `<b>${visited.length}</b> countries · <b>${Math.round(visited.length / 195 * 100)}%</b> of the world<br>` +
+  `<b>${trips.length}</b> trips · <b>${fmt(totalKm)}</b> travelled`;
+
+const esri = path => `https://server.arcgisonline.com/ArcGIS/rest/services/${path}/MapServer/tile/{z}/{y}/{x}`;
+const map = new maplibregl.Map({
+  container: 'map',
+  center: [15, 35],
+  zoom: 2,
+  attributionControl: { compact: true },
+  style: {
+    version: 8,
+    projection: { type: 'globe' },
+    sky: { 'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 5, 1, 7, 0] },
+    sources: {
+      map: { type: 'raster', tiles: [esri('World_Street_Map')], tileSize: 256, maxzoom: 19, attribution: 'Map © Esri, HERE, Garmin, © OpenStreetMap contributors' },
+      sat: { type: 'raster', tiles: [esri('World_Imagery')], tileSize: 256, maxzoom: 19, attribution: 'Imagery © Esri, Maxar, Earthstar Geographics' },
+      satLabels: { type: 'raster', tiles: [esri('Reference/World_Boundaries_and_Places')], tileSize: 256, maxzoom: 19 },
+      countries: { type: 'geojson', data: COUNTRIES },
+      legs: { type: 'geojson', data: { type: 'FeatureCollection', features: legs } },
+      stops: { type: 'geojson', data: { type: 'FeatureCollection', features: stops } },
+    },
+    layers: [
+      { id: 'map', type: 'raster', source: 'map' },
+      { id: 'sat', type: 'raster', source: 'sat', layout: { visibility: 'none' } },
+      { id: 'satLabels', type: 'raster', source: 'satLabels', layout: { visibility: 'none' } },
+      { id: 'visited', type: 'fill', source: 'countries', filter: ['in', ['get', 'iso'], ['literal', visited]], paint: { 'fill-color': '#f5a524', 'fill-opacity': 0.35 } },
+      { id: 'visited-edge', type: 'line', source: 'countries', filter: ['in', ['get', 'iso'], ['literal', visited]], paint: { 'line-color': '#f5a524', 'line-width': 1.2 } },
+      ...Object.entries(MODES).map(([by, m]) => ({
+        id: `legs-${by}`, type: 'line', source: 'legs', filter: ['==', ['get', 'by'], by],
+        layout: { 'line-cap': m.dash ? 'round' : 'butt', 'line-join': 'round' },
+        paint: { 'line-color': ['get', 'color'], 'line-width': m.width, ...(m.dash && { 'line-dasharray': m.dash }) },
+      })),
+      { id: 'stops', type: 'circle', source: 'stops', paint: { 'circle-radius': 4.5, 'circle-color': '#fff', 'circle-stroke-width': 2.5, 'circle-stroke-color': ['get', 'color'] } },
+    ],
+  },
+});
+map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-right');
+
+// Map / Satellite switch, remembered per browser.
+function setView(view) {
+  const sat = view === 'sat';
+  ['sat', 'satLabels'].forEach(id => map.setLayoutProperty(id, 'visibility', sat ? 'visible' : 'none'));
+  map.setLayoutProperty('map', 'visibility', sat ? 'none' : 'visible');
+  map.setPaintProperty('visited', 'fill-opacity', sat ? 0.28 : 0.35);
+  document.querySelectorAll('#views button').forEach(b => b.setAttribute('aria-pressed', b.dataset.view === view));
+  try { localStorage.setItem('stampbook-view', view); } catch {}
+}
+document.getElementById('views').onclick = e => e.target.dataset.view && setView(e.target.dataset.view);
+
+// Trip list: selecting a trip fades the others and flies to it.
+let selected = -1;
+function select(t) {
+  selected = selected === t ? -1 : t;
+  const fade = (on, off) => selected < 0 ? on : ['case', ['==', ['get', 'trip'], selected], on, off];
+  Object.keys(MODES).forEach(by => map.setPaintProperty(`legs-${by}`, 'line-opacity', fade(1, 0.15)));
+  map.setPaintProperty('stops', 'circle-opacity', fade(1, 0.15));
+  map.setPaintProperty('stops', 'circle-stroke-opacity', fade(1, 0.15));
+  renderTrips();
+  if (selected < 0) return;
+  // Centre on the mean of the stops on the sphere, so trips across the date line work too.
+  const pts = trips[selected].stops.filter(s => typeof s.lat === 'number');
+  const [x, y, z] = [0, 1, 2].map(k => pts.reduce((sum, s) => sum + [Math.cos(s.lat * rad) * Math.cos(s.lng * rad), Math.cos(s.lat * rad) * Math.sin(s.lng * rad), Math.sin(s.lat * rad)][k], 0));
+  const center = [Math.atan2(y, x) / rad, Math.atan2(z, Math.hypot(x, y)) / rad];
+  const b = new maplibregl.LngLatBounds();
+  pts.forEach(s => b.extend([s.lng + Math.round((center[0] - s.lng) / 360) * 360, s.lat]));
+  const padding = { top: 60, bottom: 60, left: innerWidth > 640 ? 340 : 40, right: 60 };
+  if (b.getEast() - b.getWest() > 90) map.flyTo({ center, zoom: 2 + Math.log2(Math.cos(center[1] * rad)), padding }); // globe looks bigger at high latitudes for the same zoom
+  else map.fitBounds(b, { padding, maxZoom: 7 });
+}
+function renderTrips() {
+  const nav = document.getElementById('trips');
+  nav.innerHTML = '';
+  trips.forEach((trip, t) => {
+    const btn = Object.assign(document.createElement('button'), { className: 'trip' + (t === selected ? ' on' : ''), onclick: () => select(t) });
+    btn.innerHTML = `<i style="background:${trip.color}"></i>`;
+    btn.append(trip.name, Object.assign(document.createElement('small'), { textContent: [trip.date, fmt(trip.km)].filter(Boolean).join(' · ') }));
+    nav.append(btn);
+    if (t !== selected) return;
+    const ol = document.createElement('ol');
+    trip.stops.forEach(s => {
+      const li = document.createElement('li');
+      li.append(s.by ? MODES[s.by]?.icon ?? '🚗' : '📍', ' ', Object.assign(document.createElement('b'), { textContent: s.name }), s.date ? ` · ${s.date}` : '');
+      li.onclick = () => map.flyTo({ center: [s.lng, s.lat], zoom: 9 });
+      ol.append(li);
+    });
+    nav.append(ol);
+  });
+}
+
+document.getElementById('legend').innerHTML = Object.entries(MODES).map(([by, m]) =>
+  `<svg viewBox="0 0 34 8"><line x1="2" y1="4" x2="32" y2="4" stroke="#e8ecf4" stroke-width="${m.width}" stroke-linecap="${m.dash ? 'round' : 'butt'}"` +
+  (m.dash ? ` stroke-dasharray="${m.dash.map(x => x * m.width).join(' ')}"` : '') + `/></svg><span>${m.icon} ${by}</span>`).join('') +
+  `<svg viewBox="0 0 34 8"><rect x="2" y="0" width="30" height="8" rx="2" fill="#f5a524" fill-opacity=".45" stroke="#f5a524"/></svg><span>visited country</span>`;
+
+// Hover a stop for its name, click a country for its name.
+const tip = new maplibregl.Popup({ closeButton: false, offset: 10 });
+const text = (title, sub) => { const d = document.createElement('div'); d.append(Object.assign(document.createElement('b'), { textContent: title })); if (sub) d.append(document.createElement('br'), Object.assign(document.createElement('small'), { textContent: sub })); return d; };
+map.on('mouseenter', 'stops', e => {
+  map.getCanvas().style.cursor = 'pointer';
+  const p = e.features[0].properties;
+  tip.setLngLat(e.features[0].geometry.coordinates).setDOMContent(text(p.name, [trips[p.trip].name, p.date].filter(Boolean).join(' · '))).addTo(map);
+});
+map.on('mouseleave', 'stops', () => { map.getCanvas().style.cursor = ''; tip.remove(); });
+map.on('click', e => {
+  if (map.queryRenderedFeatures(e.point, { layers: ['stops'] }).length) return;
+  const c = map.queryRenderedFeatures(e.point, { layers: ['visited'] })[0];
+  if (c) new maplibregl.Popup({ offset: 6 }).setLngLat(e.lngLat).setDOMContent(text(c.properties.name, 'visited')).addTo(map);
+});
+
+map.on('load', () => {
+  let view = 'map';
+  try { view = localStorage.getItem('stampbook-view') || 'map'; } catch {}
+  setView(view);
+  renderTrips();
+});
+</script>
+</body>
+</html>
